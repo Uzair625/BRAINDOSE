@@ -40,4 +40,4 @@ jobs:
       - name: Scan Python dependencies
         run: python -m pip_audit -r requirements.txt
       - name: Scan for leaked secrets
-        uses: gitleaks/gitleaks-action@v2
+        uses: gitleaks/gitleaks-action@v3
