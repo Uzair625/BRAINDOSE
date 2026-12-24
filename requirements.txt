@@ -1,5 +1,5 @@
 # Python 3.10–3.12 recommended. Web server uses only the standard library.
-faster-whisper>=1.1.1,<2
+faster-whisper>=1.2.1,<2
 # Faster-Whisper 1.2.1 passes metadata_errors to av.open; PyAV 19 removed it.
 av>=11,<19
 edge-tts>=7.2,<8
