@@ -1,6 +1,6 @@
 """Local-first video caption studio. Run: python app.py"""
 from __future__ import annotations
-import argparse, base64, json, math, mimetypes, os, re, shutil, tempfile, threading, uuid, webbrowser, zipfile
+import argparse, base64, hmac, json, math, mimetypes, os, re, shutil, tempfile, threading, uuid, webbrowser, zipfile, time
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -9,6 +9,7 @@ from caption_engine import (DEFAULT_STYLE, MODELS, LANGUAGES, probe, preview_vid
                             transcribe, validate_cues, validate_style, make_srt, make_vtt,
                             render, build_ass, output_size, require_ffmpeg)
 import voice_studio as voice
+import braindose_store as store
 
 ROOT = Path(__file__).resolve().parent
 def load_env_file():
@@ -27,9 +28,13 @@ def load_env_file():
 load_env_file()
 DATA = Path(os.environ.get("BRAINDOSE_DATA", str(ROOT/"projects"))).resolve()
 WEB = ROOT/"web"
-MAX_UPLOAD_MB = int(os.environ.get("BRAINDOSE_MAX_UPLOAD_MB", "1024"))
+MAX_UPLOAD_MB = int(os.environ.get("BRAINDOSE_MAX_UPLOAD_MB", "100"))
 MAX_UPLOAD = MAX_UPLOAD_MB * 1024**2
-MAX_DURATION = float(os.environ.get("BRAINDOSE_MAX_DURATION_SECONDS", "3600"))
+MAX_DURATION = float(os.environ.get("BRAINDOSE_MAX_DURATION_SECONDS", "300"))
+DAILY_TRANSCRIPTION_LIMIT = int(os.environ.get("BRAINDOSE_DAILY_TRANSCRIPTION_LIMIT", "3"))
+DAILY_GLOBAL_QUOTA = int(os.environ.get("BRAINDOSE_DAILY_GLOBAL_QUOTA", "1000"))
+STORE_DB = DATA / "braindose.sqlite3"
+store.init_store(STORE_DB)
 if MAX_UPLOAD_MB < 1 or not math.isfinite(MAX_DURATION) or MAX_DURATION <= 0:
     raise ValueError("Upload size and maximum duration settings must be positive.")
 EXTENSIONS = {".mp4",".mov",".mkv",".avi",".webm",".m4v"}
@@ -37,6 +42,10 @@ LOCK = threading.RLock()
 POOL = ThreadPoolExecutor(max_workers=1)
 ACTIVE = {}
 ID_PATTERN = re.compile(r"^[0-9a-f]{32}$")
+ABUSE = {}
+ABUSE_LOCK = threading.Lock()
+PUBLIC_MODE = os.environ.get("BRAINDOSE_PUBLIC_MODE", "0") == "1"
+FORCE_HTTPS_COOKIES = os.environ.get("BRAINDOSE_FORCE_HTTPS_COOKIES", "0") == "1"
 
 def folder_for(pid):
     if not ID_PATTERN.fullmatch(pid): raise ValueError("Invalid project ID.")
@@ -250,6 +259,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
         self.send_header("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'")
+        if FORCE_HTTPS_COOKIES:
+            self.send_header("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
         super().end_headers()
     def host_ok(self):
         host = self.headers.get("Host","").lower()
@@ -274,8 +285,16 @@ class Handler(BaseHTTPRequestHandler):
         if not self.host_ok() or self.headers.get("X-BrainDose-Local")!="1":
             raise PermissionError("Only local application requests are allowed.")
         origin=self.headers.get("Origin")
-        if origin and origin not in {f"http://127.0.0.1:{self.server.server_port}", f"http://localhost:{self.server.server_port}"}:
+        if origin and origin not in {f"http://127.0.0.1:{self.server.server_port}", f"http://localhost:{self.server.server_port}", f"https://127.0.0.1:{self.server.server_port}", f"https://localhost:{self.server.server_port}"}:
             raise PermissionError("Cross-origin write rejected.")
+        key=self.client_address[0]
+        now=time.time()
+        with ABUSE_LOCK:
+            timestamps=[stamp for stamp in ABUSE.get(key,[]) if now-stamp < 60]
+            if len(timestamps)>=60:
+                raise PermissionError("Too many requests. Wait before trying again.")
+            timestamps.append(now)
+            ABUSE[key]=timestamps
     def send_file(self, path, download=None):
         if not path.is_file(): raise FileNotFoundError("File not found.")
         total=path.stat().st_size
@@ -311,12 +330,46 @@ class Handler(BaseHTTPRequestHandler):
         if isinstance(exc,PermissionError): code=403
         elif isinstance(exc,FileNotFoundError): code=404
         elif isinstance(exc,(ValueError,KeyError,TypeError)): code=400
-        else: code=500
+        else:
+            code=500
+            if PUBLIC_MODE:
+                print(f"[BrainDose] Internal error: {type(exc).__name__}")
+                return self.send_json({"error":"An internal server error occurred."},code)
         self.send_json({"error":str(exc)},code)
+    def session_token(self):
+        cookie = self.headers.get("Cookie", "")
+        for item in cookie.split(";"):
+            key, separator, value = item.strip().partition("=")
+            if separator and key == "braindose_session":
+                return value
+        return ""
+    def require_admin(self):
+        token = os.environ.get("BRAINDOSE_ADMIN_TOKEN", "")
+        bearer = self.headers.get("Authorization", "")
+        if token and hmac.compare_digest(bearer, "Bearer " + token):
+            return
+        user = store.session_user(STORE_DB, self.session_token())
+        if not user or user.get("role") != "admin":
+            raise PermissionError("Administrator access required.")
     def do_GET(self):
         try:
             if not self.host_ok(): raise PermissionError("Invalid local host.")
             path=urlsplit(self.path).path
+            if path=="/api/health":
+                return self.send_json({"status":"ok","service":"BRAINDOSE","mode":"local-beta","version":"1.0-beta"})
+            if path=="/api/admin/feedback":
+                self.require_admin()
+                return self.send_json(store.feedback_summary(STORE_DB))
+            if path=="/api/admin/feedback.csv":
+                self.require_admin()
+                raw=store.feedback_csv(STORE_DB).encode("utf-8-sig")
+                self.send_response(200)
+                self.send_header("Content-Type","text/csv; charset=utf-8")
+                self.send_header("Content-Disposition","attachment; filename=braindose-feedback.csv")
+                self.send_header("Content-Length",str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+                return
             if path in ("/","/index.html"): return self.send_file(WEB/"index.html")
             if path in ("/style.css","/studio.js","/voice.js"): return self.send_file(WEB/path[1:])
             if path=="/api/tts/providers":
@@ -422,6 +475,28 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         try:
             self.check_write(); path=urlsplit(self.path).path
+            if path=="/api/auth/register":
+                data=self.json_body(); user=store.register(STORE_DB,data.get("email",""),data.get("password",""),data.get("name",""))
+                return self.send_json({"user":user},201)
+            if path=="/api/auth/login":
+                data=self.json_body(); result=store.login(STORE_DB,data.get("email",""),data.get("password",""))
+                secure_cookie="; Secure" if FORCE_HTTPS_COOKIES else ""
+                self.send_response(200); self.send_header("Content-Type","application/json; charset=utf-8")
+                self.send_header("Set-Cookie",f"braindose_session={result['token']}; HttpOnly{secure_cookie}; SameSite=Strict; Path=/; Max-Age=604800")
+                body=json.dumps({"user":result["user"]},ensure_ascii=False).encode("utf-8")
+                self.send_header("Content-Length",str(len(body))); self.send_header("Cache-Control","no-store"); self.end_headers(); self.wfile.write(body); return
+            if path=="/api/auth/logout":
+                store.revoke_session(STORE_DB,self.session_token())
+                secure_cookie="; Secure" if FORCE_HTTPS_COOKIES else ""
+                self.send_response(200); self.send_header("Set-Cookie",f"braindose_session=; HttpOnly{secure_cookie}; SameSite=Strict; Path=/; Max-Age=0"); self.send_header("Content-Length","2"); self.send_header("Cache-Control","no-store"); self.end_headers(); self.wfile.write(b"{}"); return
+            if path=="/api/feedback":
+                data=self.json_body(); result=store.submit_feedback(STORE_DB,data,"1.0-beta")
+                return self.send_json(result,201)
+            m=re.fullmatch(r"/api/admin/feedback/([0-9a-f]{32})",path)
+            if m:
+                self.require_admin(); data=self.json_body()
+                result=store.update_feedback(STORE_DB,m.group(1),data.get("status",""),data.get("admin_notes",data.get("notes","")))
+                return self.send_json({"id":result["id"],"status":result["status"]})
             if path=="/api/tts/detect-language":
                 data=self.json_body()
                 return self.send_json(voice.detect_language(data.get("text",""), data.get("language")))
@@ -512,6 +587,7 @@ class Handler(BaseHTTPRequestHandler):
                             f.write(chunk); remaining-=len(chunk)
                     p={"id":pid,"name":original,"source":"source"+ext,"preview":None,"metadata":None,
                        "cues":[],"style":DEFAULT_STYLE.copy(),"language":None,"render_ready":False}
+                    validate_media_signature(folder/("source"+ext),ext)
                     with LOCK: save(p); start_job(pid,"prepare")
                 except Exception:
                     shutil.rmtree(folder,ignore_errors=True); raise
@@ -566,10 +642,14 @@ class Handler(BaseHTTPRequestHandler):
                         return self.send_json({"ok":True,"syncing":True})
                     return self.send_json({"ok":True,"syncing":False})
                 if action=="transcribe":
+                    user=store.session_user(STORE_DB,self.session_token())
+                    quota_id=user["id"] if user else ("guest:"+self.client_address[0])
                     options={"model":data.get("model","small"),"language":data.get("language","auto"),
                              "device":data.get("device","cpu"),"max_words":int(data.get("max_words",6))}
                     if options["model"] not in MODELS or options["language"] not in LANGUAGES or options["device"] not in {"cpu","cuda"} or not 2<=options["max_words"]<=12:
                         raise ValueError("Invalid transcription settings.")
+                    store.consume_global_transcription(STORE_DB,DAILY_GLOBAL_QUOTA)
+                    store.consume_transcription(STORE_DB,quota_id,DAILY_TRANSCRIPTION_LIMIT)
                     start_job(pid,"transcribe",options)
                 elif action in ("save","render"):
                     cues=validate_cues(data.get("cues",p["cues"]),p["metadata"]["duration"])
@@ -588,11 +668,25 @@ class Handler(BaseHTTPRequestHandler):
             self.check_write()
             path=urlsplit(self.path).path
             match=re.fullmatch(r"/api/tts/history/([0-9a-f]{32})",path)
-            if not match: raise FileNotFoundError("Not found.")
+            if not match: raise FileNotFoundException("Not found.")
             voice.delete_record(voice_database(),match.group(1),voice_folder())
             return self.send_json({"ok":True})
         except (BrokenPipeError,ConnectionResetError): pass
         except Exception as exc: self.error_json(exc)
+
+def validate_media_signature(path: Path, extension: str) -> None:
+    with path.open("rb") as stream:
+        head = stream.read(32)
+    valid = False
+    lower = extension.lower()
+    if lower in {".mp4", ".mov", ".m4v"}:
+        valid = b"ftyp" in head[4:12]
+    elif lower in {".webm", ".mkv"}:
+        valid = head.startswith(b"\x1a\x45\xdf\xa3")
+    elif lower == ".avi":
+        valid = head.startswith(b"RIFF") and b"AVI " in head
+    if not valid:
+        raise ValueError("The uploaded file signature does not match a supported video format.")
 
 def main():
     parser=argparse.ArgumentParser(description=__doc__)

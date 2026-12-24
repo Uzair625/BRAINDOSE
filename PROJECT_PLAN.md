@@ -5,7 +5,7 @@
 **Repository:** https://github.com/Uzair625/BRAINDOSE
 
 **Current product:** Local-first Python caption and voice-over studio
-**Last reviewed:** 2026-12-23
+**Last reviewed:** 2026-12-24
 
 ## Scope and current state
 
@@ -57,3 +57,14 @@ The GitHub repository is already public and currently contains its initial READM
 - [ ] Frontend JavaScript syntax checks pass.
 - [ ] No claim of production SaaS or Vercel readiness until Phase 2 and Phase 3 gates are complete.
 - [ ] GitHub branch protection, secret scanning, and Dependabot settings reviewed by the repository owner.
+
+## 2026-12-24 implementation update
+
+- [x] Existing local-first architecture audited; 26-test baseline passed.
+- [x] Development branch and origin preserved.
+- [x] Feedback persistence, account/session primitives, public-beta UI, and admin API authorization exist.
+- [x] Added backend global daily quota and optional screenshot validation.
+- [x] Added write abuse limiting, security headers, conditional Secure cookies, and public-mode error sanitization.
+- [ ] SaaS authentication UX, tenant isolation, managed PostgreSQL/object storage, and durable worker queue remain incomplete.
+- [ ] Vercel production deployment remains blocked until the worker/database architecture is separated and credentials are provided.
+- [ ] GitHub authentication and Vercel authentication are not available in the current session.

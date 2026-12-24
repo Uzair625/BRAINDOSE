@@ -1,0 +1,1 @@
+{"$schema":"https://openapi.vercel.sh/vercel.json","framework":null,"buildCommand":"python -m compileall -q app.py caption_engine.py voice_studio.py braindose_store.py","outputDirectory":"web","installCommand":"python -m pip install -r requirements.txt","rewrites":[{"source":"/(.*)","destination":"/api/index"}]}

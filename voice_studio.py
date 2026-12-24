@@ -123,6 +123,10 @@ def detect_language(text: str, override: str | None = None) -> dict:
                 language, confidence = allowed[0].lang, float(allowed[0].prob)
         except Exception:
             language, confidence = "und", 0.0
+        if language == "und":
+            latin_letters = sum(char.isalpha() and char.isascii() for char in sample)
+            if latin_letters >= max(10, len(sample) * .20):
+                language, confidence = "en", min(.99, .55 + latin_letters / max(len(sample), 1) * .3)
     confidence = round(confidence, 3)
     return {"language": language,
             "name": LANGUAGE_NAMES.get(language, "Uncertain"),
