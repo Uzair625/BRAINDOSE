@@ -4,5 +4,5 @@ faster-whisper>=1.1.1,<2
 av>=11,<19
 edge-tts>=7.2,<8
 langdetect>=1.0.9,<2
-Pillow>=10,<13
+Pillow>=13.0.0,<14
 pytesseract>=0.3.13,<1
